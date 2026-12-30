@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import threading
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -44,6 +45,9 @@ def build_server(db_path: Path | None = None) -> MCPServer:
     db_path = Path(db_path or paths.db_path())
     server = MCPServer("new-outlook", instructions=INSTRUCTIONS, version=__version__)
     state: dict[str, Archive] = {}
+    # The SDK runs each tool call in its own thread and all share one SQLite connection. Overlapping use can
+    # deadlock the process: one thread holds the GIL and waits for SQLite's lock, another the reverse.
+    db_lock = threading.RLock()
 
     def archive() -> Archive:
         if "a" not in state:
@@ -52,7 +56,8 @@ def build_server(db_path: Path | None = None) -> MCPServer:
 
     def call(fn, *args, **kwargs):
         try:
-            return fn(archive(), *args, **kwargs)
+            with db_lock:
+                return fn(archive(), *args, **kwargs)
         except tools.ToolInputError as exc:
             raise ToolError(str(exc)) from exc
 
@@ -90,7 +95,7 @@ def build_server(db_path: Path | None = None) -> MCPServer:
     ) -> dict:
         """Search archived emails. Returns summaries with an `id` for get_email/get_thread. `freshness` says how
         current the archive is. If `warning` is present the archive may be missing newer mail: tell the user."""
-        synced = sync(archive(), [tools.live_source()]) if sync_first else None
+        synced = call(sync, [tools.live_source()]) if sync_first else None
         out = call(tools.search_emails, query, from_=sender, to=recipient, folder=folder, account=account,
                    date_from=date_from, date_to=date_to, has_attachment=has_attachment,
                    attachment_name=attachment_name, unread=unread, flagged=flagged, importance=importance,
@@ -331,7 +336,7 @@ def build_server(db_path: Path | None = None) -> MCPServer:
         Outlook's files only. The one network access is the user's own published ICS feeds, if configured.
         `all` means the sources of this platform: legacy, hxstore and ics on a Mac; owa and ics on Windows."""
         names = platform_sources() if source == "all" else [source]
-        results = sync(archive(), names)
+        results = call(sync, names)
         return {"results": [r.as_dict() for r in results]}
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
